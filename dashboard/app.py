@@ -1600,12 +1600,13 @@ def _build_all_positions(client: BybitClient, equity: float, snapshot: dict) -> 
 
 @app.route("/api/positions")
 def api_positions():
-    """Lightweight JSON feed of just {symbol, side, roi_pct} for every open
-    position -- built for the Windows desktop widget (an always-on-top
-    overlay showing position count + loss%), which polls this every few
-    seconds and has no use for the full HTML dashboard page. Reuses
-    _build_all_positions so this never drifts from what index() itself
-    shows. Same ?token=... auth as every other route here.
+    """Lightweight JSON feed of just {symbol, side, roi_pct, unrealized} for
+    every open position -- built for the Windows desktop widget (an
+    always-on-top overlay showing position count + loss% + loss amount),
+    which polls this every few seconds and has no use for the full HTML
+    dashboard page. Reuses _build_all_positions so this never drifts from
+    what index() itself shows. Same ?token=... auth as every other route
+    here.
     """
     _check_token()
     state = StateStore(os.path.join(os.getenv("DATA_DIR", "data"), "state.json"))
@@ -1618,7 +1619,8 @@ def api_positions():
     return jsonify({
         "count": len(positions),
         "positions": [
-            {"symbol": p["symbol"], "side": p["side"], "roi_pct": p.get("roi_pct")}
+            {"symbol": p["symbol"], "side": p["side"], "roi_pct": p.get("roi_pct"),
+             "unrealized": p.get("unrealized")}
             for p in positions
         ],
     })

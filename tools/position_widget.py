@@ -1,6 +1,7 @@
 """Windows desktop overlay widget: an always-on-top, draggable little window
 showing how many positions are currently open on Bybit and each one's live
-loss/profit %. Polls the dashboard's /api/positions JSON endpoint (see
+loss/profit % and USDT amount. Polls the dashboard's /api/positions JSON
+endpoint (see
 dashboard/app.py) every few seconds -- it never talks to Bybit directly,
 so it needs nothing beyond the same dashboard URL + token already used to
 open the web dashboard in a browser.
@@ -183,20 +184,26 @@ class PositionWidget:
                 child.destroy()
             for p in positions:
                 roi = p.get("roi_pct")
+                pnl = p.get("unrealized")
                 roi_str = f"{roi:+.2f}%" if roi is not None else "-"
+                pnl_str = f"{pnl:+.2f} USDT" if pnl is not None else ""
                 color = "#7ee787" if (roi is not None and roi >= 0) else "#ff7b72"
-                row = tk.Frame(self.rows_frame, bg="#0d1117")
-                row.pack(fill="x")
-                tk.Label(row, text=p.get("symbol", ""), fg="#e6edf3", bg="#0d1117",
+                block = tk.Frame(self.rows_frame, bg="#0d1117")
+                block.pack(fill="x")
+                top_row = tk.Frame(block, bg="#0d1117")
+                top_row.pack(fill="x")
+                tk.Label(top_row, text=p.get("symbol", ""), fg="#e6edf3", bg="#0d1117",
                          font=("Segoe UI", 10, "bold"), anchor="w").pack(side="left")
-                tk.Label(row, text=roi_str, fg=color, bg="#0d1117",
+                tk.Label(top_row, text=roi_str, fg=color, bg="#0d1117",
                          font=("Segoe UI", 10, "bold"), anchor="e").pack(side="right")
-                for w in (row,):
+                tk.Label(block, text=pnl_str, fg=color, bg="#0d1117",
+                         font=("Segoe UI", 8), anchor="e").pack(fill="x")
+                for w in (block, top_row):
                     w.bind("<ButtonPress-1>", self._start_drag)
                     w.bind("<B1-Motion>", self._do_drag)
                     w.bind("<ButtonRelease-1>", self._end_drag)
                     w.bind("<Button-3>", self._show_menu)
-            height = 36 + max(1, len(positions)) * 22
+            height = 36 + max(1, len(positions)) * 36
             x, y = self.root.winfo_x(), self.root.winfo_y()
             self.root.geometry(f"{WINDOW_WIDTH}x{height}+{x}+{y}")
         except tk.TclError:
