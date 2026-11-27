@@ -130,8 +130,10 @@ class PositionWidget:
         menu.tk_popup(event.x_root, event.y_root)
 
     def _prompt_for_settings(self, first_run: bool) -> bool:
-        self.root.deiconify()
-        self.root.attributes("-topmost", True)
+        # root stays withdrawn (hidden) here on purpose -- simpledialog works
+        # fine with a withdrawn parent, and deiconifying it would otherwise
+        # flash an empty, default-sized "tk"-titled window behind the dialog
+        # (observed live) for no reason.
         url = simpledialog.askstring(
             "대시보드 주소", "대시보드 URL (예: https://bybit-bot-uh6e.onrender.com)",
             initialvalue=self.cfg.get("url", ""), parent=self.root)
