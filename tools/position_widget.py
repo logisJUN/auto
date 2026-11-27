@@ -1,10 +1,23 @@
 """Windows desktop overlay widget: an always-on-top, draggable little window
 showing how many positions are currently open on Bybit and each one's live
 loss/profit % and USDT amount. Polls the dashboard's /api/positions JSON
-endpoint (see
-dashboard/app.py) every few seconds -- it never talks to Bybit directly,
-so it needs nothing beyond the same dashboard URL + token already used to
-open the web dashboard in a browser.
+endpoint (see dashboard/app.py) every REFRESH_MS -- it never talks to
+Bybit directly, so it needs nothing beyond the same dashboard URL + token
+already used to open the web dashboard in a browser.
+
+The numbers themselves are already live on every poll -- dashboard.app's
+_build_all_positions fetches a fresh price per position from Bybit on
+every /api/positions call, nothing here or there caches a stale snapshot.
+The only real "delay" is REFRESH_MS itself (how often this widget asks),
+not data staleness. A persistent connection (a Bybit websocket feeding a
+websocket endpoint on the dashboard) would shave that interval closer to
+zero, but that's a materially bigger build (Bybit WS integration, plus a
+websocket-capable layer in Flask/gunicorn on Render) for a difference a
+human glancing at a small corner widget won't actually perceive -- polling
+faster gets most of the practical benefit far more simply, bounded by how
+much extra Bybit API traffic is worth it (this account has hit Bybit's
+rate limit before from too many concurrent requests, see
+render_app.py's module docstring).
 
 This is a completely separate program from the trading bot/dashboard --
 it's meant to be built into a single Windows .exe (see
@@ -28,11 +41,10 @@ import json
 import os
 import threading
 import tkinter as tk
-from tkinter import messagebox, simpledialog
 
 import requests
 
-REFRESH_MS = 5000
+REFRESH_MS = 2000
 REQUEST_TIMEOUT_SEC = 8
 WINDOW_WIDTH = 220
 
@@ -63,9 +75,100 @@ def _save_config(cfg: dict) -> None:
         pass
 
 
+def _split_url_and_token(url: str, token: str) -> tuple[str, str]:
+    """Defensive against pasting the whole bookmarked dashboard link (URL +
+    ?token=...) into the URL field alone instead of using the separate
+    token field -- observed live, and it silently produces a URL that can
+    never connect (the request ends up hitting .../?token=xxx/api/positions,
+    not a real endpoint). If the URL has a query string, strip it off the
+    URL; if the token field was left blank, pull a token= value out of
+    that query string instead of just discarding it.
+    """
+    url = url.strip()
+    if "?" in url:
+        base, _, query = url.partition("?")
+        if not token.strip():
+            for part in query.split("&"):
+                if part.startswith("token="):
+                    token = part[len("token="):]
+                    break
+        url = base
+    return url.rstrip("/"), token.strip()
+
+
+class _SettingsDialog(tk.Toplevel):
+    """A single window with both fields (URL + token) clearly labeled and
+    separate -- replaces two back-to-back tkinter.simpledialog prompts,
+    which (a) made it easy to paste the whole URL-with-token into the first
+    one by mistake (see _split_url_and_token) and (b) could end up hidden
+    BEHIND the main widget: simpledialog's dialog is a child of the main
+    overlay window, which has -topmost set, and on Windows a topmost
+    window doesn't reliably yield z-order to its own non-topmost children
+    (observed live: reopening "설정..." to fix a bad URL/token appeared to
+    do nothing, because the dialog was there but invisible underneath the
+    overlay). This dialog sets its own -topmost + forces focus explicitly,
+    independent of the parent's.
+    """
+
+    def __init__(self, parent: tk.Tk, cfg: dict, last_error: str | None):
+        super().__init__(parent)
+        self.result: tuple[str, str] | None = None
+        self.title("Bybit 위젯 설정")
+        self.configure(bg="#0d1117")
+        self.resizable(False, False)
+        self.transient(parent)
+
+        tk.Label(self, text="대시보드 URL (예: https://bybit-bot-uh6e.onrender.com)",
+                 fg="#8b949e", bg="#0d1117", anchor="w").pack(fill="x", padx=12, pady=(12, 2))
+        self.url_entry = tk.Entry(self, width=42)
+        self.url_entry.insert(0, cfg.get("url", ""))
+        self.url_entry.pack(fill="x", padx=12)
+
+        tk.Label(self, text="DASHBOARD_TOKEN", fg="#8b949e", bg="#0d1117",
+                 anchor="w").pack(fill="x", padx=12, pady=(10, 2))
+        self.token_entry = tk.Entry(self, width=42, show="*")
+        self.token_entry.insert(0, cfg.get("token", ""))
+        self.token_entry.pack(fill="x", padx=12)
+
+        if last_error:
+            tk.Label(self, text=f"마지막 연결 오류: {last_error}", fg="#ff7b72", bg="#0d1117",
+                     wraplength=300, justify="left", anchor="w",
+                     font=("Segoe UI", 8)).pack(fill="x", padx=12, pady=(10, 0))
+
+        btn_row = tk.Frame(self, bg="#0d1117")
+        btn_row.pack(fill="x", padx=12, pady=12)
+        tk.Button(btn_row, text="저장", command=self._on_save, width=8).pack(side="right", padx=(6, 0))
+        tk.Button(btn_row, text="취소", command=self._on_cancel, width=8).pack(side="right")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.bind("<Return>", lambda _e: self._on_save())
+        self.bind("<Escape>", lambda _e: self._on_cancel())
+
+        self.attributes("-topmost", True)
+        self.lift()
+        self.after(50, self._force_focus)
+        self.url_entry.focus_set()
+        self.grab_set()
+        self.wait_window(self)
+
+    def _force_focus(self):
+        self.lift()
+        self.focus_force()
+
+    def _on_save(self):
+        url, token = _split_url_and_token(self.url_entry.get(), self.token_entry.get())
+        self.result = (url, token)
+        self.destroy()
+
+    def _on_cancel(self):
+        self.result = None
+        self.destroy()
+
+
 class PositionWidget:
     def __init__(self):
         self.cfg = _load_config()
+        self._last_error: str | None = None
         self.root = tk.Tk()
         self.root.withdraw()  # hidden until we know we have a URL/token
 
@@ -123,37 +226,37 @@ class PositionWidget:
     # -- right-click menu --------------------------------------------------------
     def _show_menu(self, event):
         menu = tk.Menu(self.root, tearoff=0)
-        menu.add_command(label="지금 새로고침", command=self._refresh)
+        menu.add_command(label="지금 새로고침", command=self._manual_refresh)
         menu.add_command(label="설정...", command=lambda: self._prompt_for_settings(first_run=False))
         menu.add_separator()
         menu.add_command(label="종료", command=self.root.destroy)
         menu.tk_popup(event.x_root, event.y_root)
 
     def _prompt_for_settings(self, first_run: bool) -> bool:
-        # root stays withdrawn (hidden) here on purpose -- simpledialog works
-        # fine with a withdrawn parent, and deiconifying it would otherwise
-        # flash an empty, default-sized "tk"-titled window behind the dialog
-        # (observed live) for no reason.
-        url = simpledialog.askstring(
-            "대시보드 주소", "대시보드 URL (예: https://bybit-bot-uh6e.onrender.com)",
-            initialvalue=self.cfg.get("url", ""), parent=self.root)
-        if url is None:
+        dialog = _SettingsDialog(self.root, self.cfg, self._last_error)
+        if dialog.result is None:
             return not first_run and bool(self.cfg.get("url") and self.cfg.get("token"))
-        token = simpledialog.askstring(
-            "대시보드 토큰", "DASHBOARD_TOKEN 값", initialvalue=self.cfg.get("token", ""), parent=self.root)
-        if token is None:
-            return not first_run and bool(self.cfg.get("url") and self.cfg.get("token"))
-        self.cfg["url"] = url.strip().rstrip("/")
-        self.cfg["token"] = token.strip()
+        self.cfg["url"], self.cfg["token"] = dialog.result
         _save_config(self.cfg)
         if not first_run:
-            self._refresh()
+            self._manual_refresh()
         return True
 
     # -- data refresh --------------------------------------------------------
     def _refresh(self):
-        threading.Thread(target=self._fetch_and_update, daemon=True).start()
+        """The one and only recurring refresh loop -- started once from
+        __init__. Never call this again elsewhere (a manual refresh or a
+        settings change used to call this too, which re-armed a SECOND,
+        independent recurring loop on top of the original one every time --
+        each click/save added yet another permanent timer, all firing
+        forever in parallel). Use _manual_refresh for a one-off fetch
+        instead; the original loop here keeps running regardless.
+        """
+        self._manual_refresh()
         self.root.after(REFRESH_MS, self._refresh)
+
+    def _manual_refresh(self):
+        threading.Thread(target=self._fetch_and_update, daemon=True).start()
 
     def _fetch_and_update(self):
         url = self.cfg.get("url", "")
@@ -164,6 +267,7 @@ class PositionWidget:
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:
+            self._last_error = str(exc)
             self.root.after(0, self._render_error, str(exc))
             return
         self.root.after(0, self._render, data)
