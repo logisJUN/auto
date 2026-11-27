@@ -13,6 +13,7 @@ on:
     branches: ["**"]
     paths:
       - "tools/position_widget.py"
+      - "tools/requirements.txt"
       - ".github/workflows/build-widget.yml"
 
 jobs:
@@ -26,7 +27,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install build dependencies
-        run: pip install pyinstaller requests
+        run: pip install pyinstaller -r tools/requirements.txt
 
       - name: Build BybitPositionWidget.exe
         run: >

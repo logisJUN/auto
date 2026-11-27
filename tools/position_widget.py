@@ -31,9 +31,19 @@ First run asks for the dashboard URL and token (e.g.
 https://bybit-bot-uh6e.onrender.com and the DASHBOARD_TOKEN from .env) via
 a small setup dialog, and remembers them in
 %APPDATA%\\BybitPositionWidget\\config.json for next time. Right-click the
-widget to reopen that dialog, force an immediate refresh, or quit --
-there's no title bar/close button by design (that's what makes it look
-like a small always-visible counter instead of an ordinary window).
+widget to reopen that dialog, force an immediate refresh, hide it, or
+quit -- there's no title bar/close button by design (that's what makes it
+look like a small always-visible counter instead of an ordinary window).
+
+Hiding the widget (right-click -> 숨기기) only withdraws the window -- it
+keeps running and polling in the background. Since a withdrawn,
+overrideredirect window has no taskbar entry, the only way back is a
+small system tray icon (bottom-right of the Windows taskbar) this also
+creates, whose own right-click menu can show the widget again or quit for
+real. Uses pystray, which picks the right native backend per OS at import
+time -- this whole module only runs on Windows in practice (see
+%APPDATA% below), and pystray's Windows backend is what actually gets
+used; its API itself isn't Windows-specific.
 """
 from __future__ import annotations
 
@@ -42,7 +52,9 @@ import os
 import threading
 import tkinter as tk
 
+import pystray
 import requests
+from PIL import Image, ImageDraw
 
 REFRESH_MS = 2000
 REQUEST_TIMEOUT_SEC = 8
@@ -165,10 +177,19 @@ class _SettingsDialog(tk.Toplevel):
         self.destroy()
 
 
+def _make_tray_icon_image() -> Image.Image:
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((2, 2, 62, 62), fill=(13, 17, 23, 255), outline=(126, 231, 135, 255), width=4)
+    draw.text((22, 20), "B", fill=(126, 231, 135, 255))
+    return img
+
+
 class PositionWidget:
     def __init__(self):
         self.cfg = _load_config()
         self._last_error: str | None = None
+        self.hidden = False
         self.root = tk.Tk()
         self.root.withdraw()  # hidden until we know we have a URL/token
 
@@ -207,7 +228,50 @@ class PositionWidget:
             widget.bind("<Button-3>", self._show_menu)
 
         self.root.deiconify()
+        self._start_tray_icon()
         self._refresh()
+
+    # -- system tray (the only way back once hidden) --------------------------------------------------------
+    def _start_tray_icon(self):
+        menu = pystray.Menu(
+            pystray.MenuItem(lambda _item: ("위젯 보이기" if self.hidden else "위젯 숨기기"),
+                              lambda: self._toggle_hidden()),
+            pystray.MenuItem("설정...", lambda: self.root.after(0, lambda: self._prompt_for_settings(first_run=False))),
+            pystray.MenuItem("종료", lambda: self._quit()),
+        )
+        self.tray_icon = pystray.Icon("bybit_position_widget", _make_tray_icon_image(),
+                                       "Bybit Position Widget", menu)
+        # pystray's run() blocks and owns its own native message loop -- runs in a
+        # background thread so it doesn't fight tkinter's mainloop for the main
+        # thread. Fine specifically because this is Windows-only in practice (see
+        # module docstring); pystray's macOS backend requires the main thread,
+        # which this would NOT satisfy there.
+        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+
+    def _toggle_hidden(self):
+        self.hidden = not self.hidden
+        self.root.after(0, self._apply_hidden_state)
+        try:
+            self.tray_icon.update_menu()
+        except Exception:
+            pass  # tray icon may not be ready yet/already stopping -- not worth failing the toggle over
+
+    def _apply_hidden_state(self):
+        try:
+            if self.hidden:
+                self.root.withdraw()
+            else:
+                self.root.deiconify()
+                self.root.attributes("-topmost", True)  # re-assert -- some window managers drop it on withdraw/deiconify
+        except tk.TclError:
+            pass  # window may already be closing
+
+    def _quit(self):
+        try:
+            self.tray_icon.stop()
+        except Exception:
+            pass
+        self.root.after(0, self.root.destroy)
 
     # -- dragging --------------------------------------------------------
     def _start_drag(self, event):
@@ -228,8 +292,9 @@ class PositionWidget:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="지금 새로고침", command=self._manual_refresh)
         menu.add_command(label="설정...", command=lambda: self._prompt_for_settings(first_run=False))
+        menu.add_command(label="숨기기 (트레이 아이콘에서 다시 보이기)", command=self._toggle_hidden)
         menu.add_separator()
-        menu.add_command(label="종료", command=self.root.destroy)
+        menu.add_command(label="종료", command=self._quit)
         menu.tk_popup(event.x_root, event.y_root)
 
     def _prompt_for_settings(self, first_run: bool) -> bool:
