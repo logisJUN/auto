@@ -10,3 +10,6 @@ logs/
 state.json
 decisions.jsonl
 .DS_Store
+tools/dist/
+tools/build/
+tools/*.spec

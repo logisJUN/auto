@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
-from flask import Flask, abort, redirect, render_template_string, request
+from flask import Flask, abort, jsonify, redirect, render_template_string, request
 
 logger = logging.getLogger("dashboard.app")
 
@@ -1503,29 +1503,13 @@ def backtest_route():
     )
 
 
-@app.route("/")
-def index():
-    _check_token()
-    state = StateStore(os.path.join(os.getenv("DATA_DIR", "data"), "state.json"))
-    snapshot = state.snapshot()
-
-    try:
-        equity = client.get_equity_usdt()
-    except BybitAPIError:
-        equity = snapshot.get("daily", {}).get("start_equity") or 0.0
-
-    usd_krw = _get_usd_krw_rate()
-    equity_krw = equity * usd_krw if usd_krw is not None else None
-
-    daily = snapshot.get("daily", {})
-    daily_pnl = daily.get("realized_pnl", 0.0)
-    daily_loss_pct = state.daily_loss_pct(equity)
-    # daily_loss_pct is clamped to >=0 (it's compared against the loss-limit
-    # circuit breaker) -- the dashboard wants the real signed change (a gain
-    # shows as a real "+", not clamped to 0), so compute that separately here.
-    start_equity = daily.get("start_equity") or 0.0
-    daily_change_pct = ((equity - start_equity) / start_equity * 100.0) if start_equity > 0 else 0.0
-
+def _build_all_positions(client: BybitClient, equity: float, snapshot: dict) -> list[dict]:
+    """Every open position this account currently has, from every source
+    this dashboard knows about (main-bot-tracked, aggressive_btc-tracked,
+    and manually-opened-on-the-exchange) -- the same list index() renders
+    as its "열린 포지션" table, factored out so /api/positions (a lightweight
+    JSON feed for the desktop widget) doesn't duplicate this logic.
+    """
     positions = []
     for symbol, trade in snapshot.get("trades", {}).items():
         try:
@@ -1611,6 +1595,59 @@ def index():
             "margin_pct": margin_pct, "roi_pct": roi_pct, "sl_pct": sl_pct, "tp_pct": tp_pct, "manual": True,
         })
 
+    return positions, exchange_query_error
+
+
+@app.route("/api/positions")
+def api_positions():
+    """Lightweight JSON feed of just {symbol, side, roi_pct} for every open
+    position -- built for the Windows desktop widget (an always-on-top
+    overlay showing position count + loss%), which polls this every few
+    seconds and has no use for the full HTML dashboard page. Reuses
+    _build_all_positions so this never drifts from what index() itself
+    shows. Same ?token=... auth as every other route here.
+    """
+    _check_token()
+    state = StateStore(os.path.join(os.getenv("DATA_DIR", "data"), "state.json"))
+    snapshot = state.snapshot()
+    try:
+        equity = client.get_equity_usdt()
+    except BybitAPIError:
+        equity = snapshot.get("daily", {}).get("start_equity") or 0.0
+    positions, _ = _build_all_positions(client, equity, snapshot)
+    return jsonify({
+        "count": len(positions),
+        "positions": [
+            {"symbol": p["symbol"], "side": p["side"], "roi_pct": p.get("roi_pct")}
+            for p in positions
+        ],
+    })
+
+
+@app.route("/")
+def index():
+    _check_token()
+    state = StateStore(os.path.join(os.getenv("DATA_DIR", "data"), "state.json"))
+    snapshot = state.snapshot()
+
+    try:
+        equity = client.get_equity_usdt()
+    except BybitAPIError:
+        equity = snapshot.get("daily", {}).get("start_equity") or 0.0
+
+    usd_krw = _get_usd_krw_rate()
+    equity_krw = equity * usd_krw if usd_krw is not None else None
+
+    daily = snapshot.get("daily", {})
+    daily_pnl = daily.get("realized_pnl", 0.0)
+    daily_loss_pct = state.daily_loss_pct(equity)
+    # daily_loss_pct is clamped to >=0 (it's compared against the loss-limit
+    # circuit breaker) -- the dashboard wants the real signed change (a gain
+    # shows as a real "+", not clamped to 0), so compute that separately here.
+    start_equity = daily.get("start_equity") or 0.0
+    daily_change_pct = ((equity - start_equity) / start_equity * 100.0) if start_equity > 0 else 0.0
+
+    positions, exchange_query_error = _build_all_positions(client, equity, snapshot)
     total_unrealized = sum(p["unrealized"] for p in positions)
 
     log_dir = os.getenv("LOG_DIR", "logs")
