@@ -17,7 +17,14 @@ human glancing at a small corner widget won't actually perceive -- polling
 faster gets most of the practical benefit far more simply, bounded by how
 much extra Bybit API traffic is worth it (this account has hit Bybit's
 rate limit before from too many concurrent requests, see
-render_app.py's module docstring).
+render_app.py's module docstring) -- and, it turns out, by Render's own
+egress bandwidth billing: polling with a fresh connection every time (no
+Session reuse) made Render resend its full TLS certificate chain on every
+single poll, which is outbound bytes from Render's side and a real
+traced-to-this charge appeared because of it. Fixed by sharing one
+requests.Session across every poll (HTTP keep-alive); REFRESH_MS can be
+raised back up from here if even that reused-connection cost needs to be
+lower.
 
 This is a completely separate program from the trading bot/dashboard --
 it's meant to be built into a single Windows .exe (see
@@ -190,6 +197,16 @@ class PositionWidget:
         self.cfg = _load_config()
         self._last_error: str | None = None
         self.hidden = False
+        # One shared connection, reused across every poll (requests.get()
+        # at module level opens and tears down a brand new TLS connection
+        # every single call -- at REFRESH_MS=2000, 24/7, that's tens of
+        # thousands of fresh TLS handshakes a day, each one making the
+        # server resend its full certificate chain as outbound bytes.
+        # Reusing one Session keeps the connection alive via HTTP
+        # keep-alive instead, cutting that overhead to effectively once.
+        # Observed live: a real Render bandwidth overage charge traced back
+        # to this.
+        self._session = requests.Session()
         self.root = tk.Tk()
         self.root.withdraw()  # hidden until we know we have a URL/token
 
@@ -271,6 +288,10 @@ class PositionWidget:
             self.tray_icon.stop()
         except Exception:
             pass
+        try:
+            self._session.close()
+        except Exception:
+            pass
         self.root.after(0, self.root.destroy)
 
     # -- dragging --------------------------------------------------------
@@ -327,8 +348,8 @@ class PositionWidget:
         url = self.cfg.get("url", "")
         token = self.cfg.get("token", "")
         try:
-            resp = requests.get(f"{url}/api/positions", params={"token": token},
-                                 timeout=REQUEST_TIMEOUT_SEC)
+            resp = self._session.get(f"{url}/api/positions", params={"token": token},
+                                      timeout=REQUEST_TIMEOUT_SEC)
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:
